@@ -69,6 +69,7 @@ for (const { lid, gid } of groups.values()) {
   }
 }
 
-if (Object.keys(rooms).length === 0) throw new Error('LibCal returned no slots')
+// Every request was answered, so an empty grid means nothing can be booked on
+// these days (a break, for instance). Publish that; the site shows the rooms as closed.
 await writeFile(output, JSON.stringify({ updated: new Date().toISOString(), timeZone: site.timeZone, source: `${site.libcal}/allspaces`, rooms }))
 console.log(`${Object.keys(rooms).length} rooms, ${start} to ${end}, written to ${output}`)
