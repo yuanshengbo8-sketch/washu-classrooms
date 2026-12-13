@@ -2,40 +2,74 @@ name: Study room availability
 
 # Reads the public LibCal booking grid for the library study rooms and
 # publishes it as one JSON file on the `live-data` branch, which the site
-# loads. Three small requests per run, ten seconds apart. To stop it, disable
-# this workflow under Actions; the site then says live data is unavailable.
+# loads. Three small requests every 20 minutes, ten seconds apart.
+#
+# GitHub starts scheduled workflows hours late on quiet repositories, so one
+# run keeps going for about five hours, reading the grid every 20 minutes,
+# and then starts the next run itself. The schedule below is only a watchdog
+# that restarts the chain if it ever breaks. To stop it, disable this
+# workflow under Actions; the site then says live data is unavailable.
 on:
   schedule:
-    # Every 20 minutes from 7 am to midnight St. Louis time (UTC-5/-6).
-    - cron: '7,27,47 12-23,0-6 * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
+    inputs:
+      chained:
+        description: Started by the previous run (leave off when starting by hand)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  actions: write
 
-concurrency:
-  group: study-availability
-  cancel-in-progress: true
+env:
+  GH_TOKEN: ${{ github.token }}
+  ROUNDS: 16
+  EVERY_SECONDS: 1200
 
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 345
     steps:
+      - name: Leave if another run is already going
+        id: guard
+        if: ${{ !inputs.chained }}
+        run: |
+          others=$(gh run list -R "${{ github.repository }}" --workflow study-availability.yml --limit 30 \
+            --json databaseId,status \
+            --jq '[.[] | select(.status != "completed" and .databaseId != ${{ github.run_id }})] | length')
+          echo "other runs: $others"
+          if [ "$others" -gt 0 ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/checkout@v4
+        if: steps.guard.outputs.skip != 'true'
       - uses: actions/setup-node@v4
+        if: steps.guard.outputs.skip != 'true'
         with:
           node-version: 22
-      - name: Read the booking grid
+      - name: Read and publish the booking grid every 20 minutes
+        if: steps.guard.outputs.skip != 'true'
         run: |
-          mkdir live
-          node scripts/fetch-availability.mjs live/study-availability.json
-      - name: Publish to the live-data branch
-        run: |
-          cd live
-          git init -q -b live-data
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add study-availability.json
-          git commit -q -m "Study room availability"
-          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" live-data
+          publish() {
+            rm -rf live && mkdir live
+            node scripts/fetch-availability.mjs live/study-availability.json || return 1
+            (
+              cd live
+              git init -q -b live-data
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add study-availability.json
+              git commit -q -m "Study room availability"
+              git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" live-data
+            )
+          }
+          for round in $(seq 1 "$ROUNDS"); do
+            started=$(date +%s)
+            if publish; then echo "round $round: published at $(date -u +%H:%M)"; else echo "::warning::round $round failed, trying again next time"; fi
+            wait=$(( EVERY_SECONDS - ($(date +%s) - started) ))
+            if [ "$wait" -gt 0 ]; then sleep "$wait"; fi
+          done
+      - name: Start the next run
+        if: ${{ !cancelled() && steps.guard.outputs.skip != 'true' }}
+        run: gh workflow run study-availability.yml -R "${{ github.repository }}" --ref main -f chained=true
